@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
+from cookiecutter.exceptions import FailedHookException
 from typer.testing import CliRunner
 
 from pyds.cli import project as project_module
@@ -34,6 +36,7 @@ def test_project_init_respects_template_flag() -> None:
         mock_cookiecutter.assert_called_once_with(
             "https://example.com/tpl.git",
             accept_hooks=True,
+            keep_project_on_failure=True,
         )
 
 
@@ -45,6 +48,7 @@ def test_project_init_skip_hooks() -> None:
         assert result.exit_code == 0
         mock_cookiecutter.assert_called_once()
         assert mock_cookiecutter.call_args[1]["accept_hooks"] is False
+        assert mock_cookiecutter.call_args[1]["keep_project_on_failure"] is True
 
 
 def test_project_init_with_hooks_skips_pyds_github_prompt() -> None:
@@ -63,3 +67,32 @@ def test_project_init_with_hooks_skips_pyds_github_prompt() -> None:
         mock_is_gh_installed.assert_not_called()
         mock_confirm.assert_not_called()
         mock_create_github_repo.assert_not_called()
+
+
+def test_project_init_keeps_project_when_hook_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A failed post-generation hook keeps the project and says where it is.
+
+    Cookiecutter deletes the generated project on a hook failure unless told
+    otherwise. By then the project may hold a finished `pixi install`, so the
+    default is destructive. pyds must keep it, point at it, and exit non-zero.
+    """
+    monkeypatch.chdir(tmp_path)
+
+    def failing_cookiecutter(*args, **kwargs):
+        """Stand in for cookiecutter: create the project dir, then fail like a hook."""
+        assert kwargs["keep_project_on_failure"] is True
+        # The hook generates the project before it fails, so the directory exists.
+        (tmp_path / "new-project").mkdir()
+        raise FailedHookException("Hook script failed (exit status: 1)")
+
+    with patch.object(project_module, "cookiecutter", side_effect=failing_cookiecutter):
+        runner = CliRunner(mix_stderr=True)
+        result = runner.invoke(project_module.app, [])
+
+    assert result.exit_code == 1
+    assert "generated project was kept" in result.output
+    # Rich wraps long paths to the terminal width, so compare without whitespace.
+    squashed = "".join(result.output.split())
+    assert f"Projectkeptat:{tmp_path / 'new-project'}" in squashed
